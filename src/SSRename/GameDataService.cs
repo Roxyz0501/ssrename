@@ -9,7 +9,6 @@ namespace SSRename
 {
     internal sealed class GameDataService
     {
-        private readonly Dictionary<int, string> placeNames = new Dictionary<int, string>();
         private readonly Dictionary<int, string> weatherNames = new Dictionary<int, string>();
         private readonly Dictionary<int, WeatherRate> weatherRates = new Dictionary<int, WeatherRate>();
         private readonly Dictionary<uint, TerritoryWeather> territories = new Dictionary<uint, TerritoryWeather>();
@@ -18,10 +17,12 @@ namespace SSRename
         public GameDataService(string language = null)
         {
             this.language = language;
+            // Only the territory lookup survives initialization.
+            var placeNames = new Dictionary<int, string>();
             LoadNames("SSRename.Data.PlaceName.csv", placeNames);
             LoadNames("SSRename.Data.Weather.csv", weatherNames);
             LoadWeatherRates();
-            LoadTerritories();
+            LoadTerritories(placeNames);
         }
 
         public string GetPlaceName(uint territoryId)
@@ -84,7 +85,7 @@ namespace SSRename
 
         private void LoadNames(string resourceName, IDictionary<int, string> destination)
         {
-            foreach (var fields in ReadResource(resourceName))
+            foreach (var fields in ReadResource(resourceName, 2))
             {
                 int id;
                 if (fields.Count > 1 && int.TryParse(fields[0], out id) && id > 0)
@@ -94,7 +95,7 @@ namespace SSRename
 
         private void LoadWeatherRates()
         {
-            foreach (var fields in ReadResource("SSRename.Data.WeatherRate.csv"))
+            foreach (var fields in ReadResource("SSRename.Data.WeatherRate.csv", 17))
             {
                 int id;
                 if (fields.Count < 17 || !int.TryParse(fields[0], out id))
@@ -110,9 +111,9 @@ namespace SSRename
             }
         }
 
-        private void LoadTerritories()
+        private void LoadTerritories(Dictionary<int, string> placeNames)
         {
-            foreach (var fields in ReadResource("SSRename.Data.TerritoryType.csv"))
+            foreach (var fields in ReadResource("SSRename.Data.TerritoryType.csv", 22))
             {
                 uint id;
                 int regionId, zoneId, placeId, weatherRateId;
@@ -130,7 +131,7 @@ namespace SSRename
             }
         }
 
-        private IEnumerable<IList<string>> ReadResource(string resourceName)
+        private IEnumerable<IList<string>> ReadResource(string resourceName, int columns)
         {
             var assembly = Assembly.GetExecutingAssembly();
             using (var stream = assembly.GetManifestResourceStream(resourceName))
@@ -145,15 +146,15 @@ namespace SSRename
                     {
                         if (first) { first = false; continue; }
                         if (!string.IsNullOrWhiteSpace(line))
-                            yield return ParseCsvLine(line);
+                            yield return ParseCsvLine(line, columns);
                     }
                 }
             }
         }
 
-        internal static IList<string> ParseCsvLine(string line)
+        internal static IList<string> ParseCsvLine(string line, int columns = int.MaxValue)
         {
-            var result = new List<string>();
+            var result = new List<string>(Math.Min(columns, 22));
             var value = new StringBuilder();
             var quoted = false;
             for (var i = 0; i < line.Length; i++)
@@ -164,7 +165,12 @@ namespace SSRename
                     if (quoted && i + 1 < line.Length && line[i + 1] == '"') { value.Append('"'); i++; }
                     else quoted = !quoted;
                 }
-                else if (c == ',' && !quoted) { result.Add(value.ToString()); value.Clear(); }
+                else if (c == ',' && !quoted)
+                {
+                    result.Add(value.ToString());
+                    if (result.Count == columns) return result;
+                    value.Clear();
+                }
                 else value.Append(c);
             }
             result.Add(value.ToString());

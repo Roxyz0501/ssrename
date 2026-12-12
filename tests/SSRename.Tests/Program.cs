@@ -24,8 +24,13 @@ namespace SSRename.Tests
             Run("CSV quoted fields", TestCsv);
             Run("game data and weather", TestGameData);
             Run("file name format", TestFileName);
-            Run("collision suffix", TestCollision);
+            Run("collision suffix and competing output creator", TestCollision);
             Run("watcher integration", TestWatcher);
+            Run("burst, duplicate events, collisions and capture-time metadata", TestBurst);
+            Run("same source reused during notification", TestPathReuse);
+            Run("empty and locked file, duplicate after move", TestSlowWriter);
+            Run("stop drains workers and drops queued jobs before restart", TestBurstStop);
+            Run("real watcher burst in the default same-folder mode", TestLiveBurst);
             Run("support link launch and safe failure", TestSupportLink);
             Run("OS language mapping and fallback", TestLocalization);
             Run("SemVer comparison", TestSemVersion);
@@ -110,6 +115,9 @@ namespace SSRename.Tests
             Equal(3, fields.Count);
             Equal("場所,詳細", fields[1]);
             Equal("a\"b", fields[2]);
+            var prefix = GameDataService.ParseCsvLine("1,\"two, parts\",unused", 2);
+            Equal(2, prefix.Count);
+            Equal("two, parts", prefix[1]);
         }
 
         private static void TestGameData()
@@ -129,6 +137,8 @@ namespace SSRename.Tests
                 @"C:\screenshots\ffxiv_20260731_142530_123.png",
                 "ffxiv_{timestamp}_{character}@{world}_{place}_{weather}_{et}", context);
             Equal("ffxiv_20260731_142530_123_Taro Yamada@Chocobo_場所_東_快晴_ET1842.png", value);
+            Equal("A_B_C", FileNameService.CleanToken(" .A:__*B\u0002?C. ", "missing"));
+            Equal("missing", FileNameService.CleanToken(" ... ", "missing"));
         }
 
         private static void TestCollision()
@@ -140,7 +150,23 @@ namespace SSRename.Tests
                 var existing = Path.Combine(root, "target.png");
                 File.WriteAllText(source, "source");
                 File.WriteAllText(existing, "existing");
-                Equal(Path.Combine(root, "target_2.png"), FileNameService.FindAvailablePath(root, "target.png", source));
+                Equal(Path.Combine(root, "target_2.png"), FileNameService.MoveToAvailablePath(root, "target.png", source));
+                Equal("existing", File.ReadAllText(existing));
+                Equal<string>(null, FileNameService.MoveToAvailablePath(root, "target.png", existing));
+                var missing = Path.Combine(root, "new");
+                Equal(Path.Combine(missing, "target.png"), FileNameService.MoveToAvailablePath(missing, "target.png", existing));
+                Equal("existing", File.ReadAllText(Path.Combine(missing, "target.png")));
+                var competitors = 0;
+                var moved = FileNameService.MoveToAvailablePath(root, "race.png", Path.Combine(missing, "target.png"),
+                    "en", CancellationToken.None, (a,b) =>
+                    {
+                        if (++competitors <= 2) File.WriteAllText(b, "other");
+                        File.Move(a,b);
+                    });
+                Equal(Path.Combine(root, "race_3.png"), moved);
+                Equal("other", File.ReadAllText(Path.Combine(root, "race.png")));
+                Equal("other", File.ReadAllText(Path.Combine(root, "race_2.png")));
+                Equal("existing", File.ReadAllText(moved));
             }
             finally { Directory.Delete(root, true); }
         }
@@ -175,6 +201,170 @@ namespace SSRename.Tests
                 }
             }
             finally { completed.Dispose(); Directory.Delete(root, true); }
+        }
+
+        private static void TestBurst()
+        {
+            var root = NewTemporaryRoot();
+            try
+            {
+                var output = Directory.CreateDirectory(Path.Combine(root, "out")).FullName;
+                var sentinel = Path.Combine(output, "old.png");
+                File.WriteAllText(sentinel, "keep");
+                var files = Enumerable.Range(0, 48).Select(i => Path.Combine(root, i + ".png")).ToArray();
+                foreach (var file in files) File.WriteAllText(file, Path.GetFileName(file));
+                int waits = 0, snapshots = 0, moves = 0, errors = 0;
+                using (var gate = new ManualResetEventSlim(false))
+                using (var watcher = new ScreenshotWatcher((path, timeout, token) =>
+                {
+                    Interlocked.Increment(ref waits);
+                    return gate.Wait(5000, token);
+                }))
+                {
+                    var ctx = Context(); ctx.PlaceName = "old";
+                    var settings = new PluginSettings { ScreenshotFolder = root, UseScreenshotFolderAsDestination = false,
+                        DestinationFolder = output, FileNameTemplate = "{place}" };
+                    watcher.FileRenamed += (a,b) => Interlocked.Increment(ref moves);
+                    watcher.StatusChanged += (message,error) => { if (error) Interlocked.Increment(ref errors); };
+                    watcher.Restart(settings, () => { Interlocked.Increment(ref snapshots); return ctx; });
+                    foreach (var file in files)
+                    {
+                        watcher.NotifyCreatedForTests(file);
+                        watcher.NotifyCreatedForTests(file.ToUpperInvariant());
+                    }
+                    Equal(4, watcher.ActiveJobCount);
+                    ctx = Context();
+                    settings.FileNameTemplate = "later";
+                    watcher.UpdateSettings(settings);
+                    gate.Set();
+                    True(SpinWait.SpinUntil(() => watcher.ActiveJobCount == 0, 8000), "burst did not drain");
+                    Equal(0, errors); Equal(files.Length, moves); Equal(files.Length, waits); Equal(files.Length, snapshots);
+                    Equal("keep", File.ReadAllText(sentinel));
+                    var result = Directory.GetFiles(output, "old_*.png").Select(File.ReadAllText).ToArray();
+                    Equal(files.Length, result.Length);
+                    True(new HashSet<string>(result).SetEquals(files.Select(Path.GetFileName)), "lost or overwritten image");
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void TestPathReuse()
+        {
+            var root = NewTemporaryRoot();
+            try
+            {
+                var source = Path.Combine(root, "capture.png");
+                int moves = 0;
+                using (var watcher = new ScreenshotWatcher())
+                {
+                    watcher.FileRenamed += (a,b) =>
+                    {
+                        if (Interlocked.Increment(ref moves) == 1)
+                            File.WriteAllText(source, "second");
+                    };
+                    watcher.Restart(new PluginSettings { ScreenshotFolder = root, FileNameTemplate = "same" }, Context);
+                    File.WriteAllText(source, "first");
+                    True(SpinWait.SpinUntil(() => Volatile.Read(ref moves) == 2 && watcher.ActiveJobCount == 0, 8000), "reused path lost");
+                    Equal("first", File.ReadAllText(Path.Combine(root, "same.png")));
+                    Equal("second", File.ReadAllText(Path.Combine(root, "same_2.png")));
+                    Equal(2, moves);
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void TestSlowWriter()
+        {
+            var root = NewTemporaryRoot();
+            try
+            {
+                var source = Path.Combine(root, "slow.bmp");
+                int moves = 0, errors = 0;
+                using (var watcher = new ScreenshotWatcher())
+                {
+                    watcher.FileRenamed += (a,b) => Interlocked.Increment(ref moves);
+                    watcher.StatusChanged += (message,error) => { if (error) Interlocked.Increment(ref errors); };
+                    watcher.Restart(new PluginSettings { ScreenshotFolder = root, FileNameTemplate = "result" }, Context);
+                    File.WriteAllBytes(source, new byte[0]);
+                    True(SpinWait.SpinUntil(() => watcher.ActiveJobCount == 1, 3000), "empty file not queued");
+                    Thread.Sleep(180);
+                    using (var writing = new FileStream(source, FileMode.Open, FileAccess.Write, FileShare.Read))
+                    {
+                        writing.WriteByte(1); writing.Flush();
+                        watcher.NotifyCreatedForTests(source);
+                        Thread.Sleep(200);
+                        Equal(0, moves);
+                        writing.WriteByte(2);
+                    }
+                    True(SpinWait.SpinUntil(() => watcher.ActiveJobCount == 0, 4000), "still waiting on closed file");
+                    watcher.NotifyCreatedForTests(source);
+                    True(SpinWait.SpinUntil(() => watcher.ActiveJobCount == 0, 1500), "stale notification waited for future shot");
+                    Equal(1, moves); Equal(0, errors);
+                    True(BytesEqual(new byte[] { 1, 2 }, File.ReadAllBytes(Path.Combine(root, "result.bmp"))), "incomplete image");
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void TestBurstStop()
+        {
+            var root = NewTemporaryRoot();
+            try
+            {
+                var files = Enumerable.Range(0, 24).Select(i => Path.Combine(root, i + ".jpeg")).ToArray();
+                foreach (var file in files) File.WriteAllText(file, "original");
+                int entered = 0, moved = 0;
+                using (var watcher = new ScreenshotWatcher((path, timeout, token) =>
+                {
+                    if (path.EndsWith("fresh.jpeg")) return true;
+                    Interlocked.Increment(ref entered);
+                    token.WaitHandle.WaitOne(5000);
+                    token.ThrowIfCancellationRequested();
+                    return true;
+                }))
+                {
+                    var settings = new PluginSettings { ScreenshotFolder = root, FileNameTemplate = "renamed" };
+                    watcher.FileRenamed += (a,b) => Interlocked.Increment(ref moved);
+                    watcher.Restart(settings, Context);
+                    foreach (var file in files) watcher.NotifyCreatedForTests(file);
+                    True(SpinWait.SpinUntil(() => Volatile.Read(ref entered) >= 1, 3000), "worker not started");
+                    watcher.Stop();
+                    Equal(0, watcher.ActiveJobCount); Equal(0, moved);
+                    True(entered <= 4 && files.All(File.Exists), "queued work ran after stop");
+                    var fresh = Path.Combine(root, "fresh.jpeg");
+                    File.WriteAllText(fresh, "fresh");
+                    watcher.Restart(settings, Context);
+                    watcher.NotifyCreatedForTests(fresh);
+                    True(SpinWait.SpinUntil(() => watcher.ActiveJobCount == 0, 3000), "restart stalled");
+                    Equal(1, moved); True(files.All(File.Exists), "past generation ran after restart");
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void TestLiveBurst()
+        {
+            var root = NewTemporaryRoot();
+            try
+            {
+                const int count = 32;
+                int moves = 0, errors = 0;
+                using (var watcher = new ScreenshotWatcher())
+                {
+                    watcher.FileRenamed += (a,b) => Interlocked.Increment(ref moves);
+                    watcher.StatusChanged += (message,error) => { if (error) Interlocked.Increment(ref errors); };
+                    watcher.Restart(new PluginSettings { ScreenshotFolder = root }, Context);
+                    for (int i = 0; i < count; ++i)
+                        File.WriteAllText(Path.Combine(root, "ffxiv_20260731_142530_" + i.ToString("000") + ".png"), i.ToString());
+                    True(SpinWait.SpinUntil(() => Volatile.Read(ref moves) == count && watcher.ActiveJobCount == 0, 10000), "real burst did not drain");
+                    watcher.Stop();
+                    Equal(count, moves); Equal(0, errors);
+                    var output = Directory.GetFiles(root, "*Chocobo*.png");
+                    Equal(count, output.Length);
+                    Equal(count, output.Select(File.ReadAllText).Distinct().Count());
+                }
+            }
+            finally { Directory.Delete(root, true); }
         }
 
         private static void TestSupportLink()

@@ -14,6 +14,8 @@ namespace SSRename
         private MethodInfo getPlayerId;
         private MethodInfo getTerritoryId;
         private MethodInfo getServerTimestamp;
+        private Type combatantType;
+        private PropertyInfo combatantId;
         private string zoneNameFromLog;
 
         public FfxivContextProvider(GameDataService gameData)
@@ -46,12 +48,12 @@ namespace SSRename
                     EorzeaTime = GameDataService.GetEorzeaTime(serverTime)
                 };
 
-                var combatants = getCombatants.Invoke(repository, null) as IEnumerable;
+                var combatants = playerId == 0 ? null : getCombatants.Invoke(repository, null) as IEnumerable;
                 if (combatants != null)
                 {
                     foreach (var combatant in combatants)
                     {
-                        if (combatant == null || ReadUInt(combatant, "ID") != playerId)
+                        if (combatant == null || ReadCombatantId(combatant) != playerId)
                             continue;
                         context.CharacterName = ReadString(combatant, "Name");
                         context.WorldName = ReadString(combatant, "WorldName");
@@ -131,10 +133,16 @@ namespace SSRename
             catch { return null; }
         }
 
-        private static uint ReadUInt(object value, string propertyName)
+        private uint ReadCombatantId(object value)
         {
-            var property = value.GetType().GetProperty(propertyName, BindingFlags.Public | BindingFlags.Instance);
-            return property == null ? 0 : Convert.ToUInt32(property.GetValue(value, null));
+            // Cache only the accessor. IDs, names and worlds can all change between ticks.
+            var type = value.GetType();
+            if (combatantType != type)
+            {
+                combatantId = type.GetProperty("ID", BindingFlags.Public | BindingFlags.Instance);
+                combatantType = type;
+            }
+            return combatantId == null ? 0 : Convert.ToUInt32(combatantId.GetValue(value, null));
         }
 
         private static string ReadString(object value, string propertyName)

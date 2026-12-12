@@ -185,9 +185,9 @@ namespace SSRename
         private void OnContextTick(object sender, EventArgs e)
         {
             if (Volatile.Read(ref shuttingDown) != 0 || contextProvider == null) return;
-            var snapshot = RuntimeSettings();
-            var status = contextProvider.Read(snapshot.Language);
-            latestContext = status.Context == null ? null : status.Context.Clone();
+            var status = contextProvider.Read(hostedLanguage ?? settings.Language);
+            // Read creates a new immutable-by-convention snapshot on each UI tick.
+            latestContext = status.Context;
             if (control != null) control.SetContext(status);
         }
 
@@ -218,11 +218,7 @@ namespace SSRename
         {
             if (Volatile.Read(ref shuttingDown) != 0 || screenshotWatcher == null) return;
             var snapshot = RuntimeSettings();
-            screenshotWatcher.Restart(snapshot, delegate
-            {
-                var value = latestContext;
-                return value == null ? null : value.Clone();
-            });
+            screenshotWatcher.Restart(snapshot, () => latestContext);
         }
 
         private void OnLogLineRead(bool isImport, LogLineEventArgs logInfo)
@@ -235,12 +231,11 @@ namespace SSRename
         private void OnWatcherStatus(string message, bool isError)
         {
             if (Volatile.Read(ref shuttingDown) != 0) return;
-            var snapshot = RuntimeSettings();
             if (control != null) control.SetWatcherStatus(message, isError);
             PostUi(delegate
             {
                 if (actStatus != null)
-                    actStatus.Text = "SSRename: " + message + (updateAvailable ? "  |  " + Localization.T(snapshot.Language, "update_available") : string.Empty);
+                    actStatus.Text = "SSRename: " + message + (updateAvailable ? "  |  " + Localization.T(hostedLanguage ?? settings.Language, "update_available") : string.Empty);
             });
         }
 

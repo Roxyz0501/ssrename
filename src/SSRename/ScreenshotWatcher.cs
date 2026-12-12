@@ -12,16 +12,18 @@ namespace SSRename
             public string SourcePath;
             public long Generation;
             public PluginSettings Settings;
-            public Func<ScreenshotContext> ContextProvider;
+            public ScreenshotContext Context;
             public CancellationTokenSource Cancellation;
         }
 
         private static readonly HashSet<string> Extensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { ".png", ".jpg", ".jpeg", ".bmp" };
         private const int MaximumConcurrentJobs = 4;
+        private const int MaximumPendingJobs = 256;
         private readonly object sync = new object();
         private readonly object lifecycleSync = new object();
         private readonly HashSet<string> processing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Queue<WorkItem> pending = new Queue<WorkItem>();
         private readonly Func<string, TimeSpan, CancellationToken, bool> readyWaiter;
         private FileSystemWatcher watcher;
         private PluginSettings settings;
@@ -99,7 +101,7 @@ namespace SSRename
                     created = new FileSystemWatcher(snapshot.ScreenshotFolder)
                     {
                         IncludeSubdirectories = false,
-                        NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime | NotifyFilters.Size
+                        NotifyFilter = NotifyFilters.FileName
                     };
                     created.Created += OnCreated;
                     created.Error += OnWatcherError;
@@ -150,6 +152,7 @@ namespace SSRename
             lock (sync)
             {
                 accepting = false;
+                pending.Clear();
                 oldWatcher = watcher;
                 watcher = null;
                 oldCancellation = generationCancellation;
@@ -186,83 +189,109 @@ namespace SSRename
             if (!Extensions.Contains(Path.GetExtension(e.FullPath)))
                 return;
 
-            WorkItem work = null;
-            Func<string,string> rejection = null;
+            long currentGeneration;
             lock (sync)
             {
                 if (disposed || !accepting || !ReferenceEquals(sender, watcher) || settings == null || !settings.RenameEnabled || generationCancellation == null)
                     return;
-                if (processing.Contains(e.FullPath)) return;
-                if (activeJobs >= MaximumConcurrentJobs)
-                    rejection = lang => Localization.T(lang, "watch_queue_full");
-                else
+                currentGeneration = generation;
+                if (!processing.Add(e.FullPath)) return;
+                if (pending.Count < MaximumPendingJobs)
                 {
-                    processing.Add(e.FullPath);
-                    activeJobs++;
-                    work = new WorkItem
+                    // Settings are replaced, never mutated. The provider reads the latest
+                    // published snapshot only; do not query ACT on a watcher thread.
+                    var work = new WorkItem
                     {
                         SourcePath = e.FullPath,
                         Generation = generation,
-                        Settings = settings.Clone(),
-                        ContextProvider = contextProvider,
+                        Settings = settings,
                         Cancellation = generationCancellation
                     };
+                    try { work.Context = contextProvider?.Invoke(); }
+                    catch (Exception) { /* A missing snapshot leaves the original intact. */ }
+                    if (activeJobs == MaximumConcurrentJobs)
+                    {
+                        pending.Enqueue(work);
+                        return;
+                    }
+                    if (ThreadPool.QueueUserWorkItem(DrainQueue, work))
+                    {
+                        activeJobs++;
+                        return;
+                    }
                 }
+                processing.Remove(e.FullPath);
             }
+            Report(currentGeneration, lang => Localization.T(lang, "watch_queue_full"), true, true);
+        }
 
-            if (work == null)
+        private void DrainQueue(object state)
+        {
+            var work = (WorkItem)state;
+            while (true)
             {
-                if (rejection != null) ReportForCurrent(rejection, true);
-                return;
-            }
-
-            if (!ThreadPool.QueueUserWorkItem(ProcessFile, work))
-            {
-                CompleteWork(work);
-                Report(work.Generation, lang => Localization.T(lang, "watch_queue_full"), true, true);
+                ProcessFile(work);
+                lock (sync)
+                {
+                    if (pending.Count == 0)
+                    {
+                        if (--activeJobs == 0) Monitor.PulseAll(sync);
+                        return;
+                    }
+                    work = pending.Dequeue();
+                }
             }
         }
 
-        private void ProcessFile(object state)
+        private void ProcessFile(WorkItem work)
         {
-            var work = (WorkItem)state;
+            bool released = false;
             try
             {
                 var token = work.Cancellation.Token;
-                if (!readyWaiter(work.SourcePath, TimeSpan.FromSeconds(12), token))
+                token.ThrowIfCancellationRequested();
+                bool ready;
+                try { ready = readyWaiter(work.SourcePath, TimeSpan.FromSeconds(12), token); }
+                catch (FileNotFoundException) { return; } // A late duplicate after a successful move.
+                if (!ready)
                 {
                     token.ThrowIfCancellationRequested();
                     throw new IOException(Localization.T(work.Settings.Language, "write_timeout"));
                 }
                 token.ThrowIfCancellationRequested();
-                var context = work.ContextProvider == null ? null : work.ContextProvider();
-                token.ThrowIfCancellationRequested();
-                if (context == null || string.IsNullOrWhiteSpace(context.CharacterName) || string.IsNullOrWhiteSpace(context.WorldName))
+                var context = work.Context;
+                // Preserve the old opportunity to acquire a missing identity while the
+                // file is being written, but never replace a valid capture-time identity.
+                if (!HasIdentity(context)) context = contextProvider?.Invoke();
+                if (!HasIdentity(context))
                     throw new InvalidOperationException(Localization.T(work.Settings.Language, "context_missing"));
 
                 var fileName = FileNameService.BuildFileName(work.SourcePath, work.Settings.FileNameTemplate, context, work.Settings.Language);
                 var destinationFolder = work.Settings.EffectiveDestinationFolder;
                 if (string.IsNullOrWhiteSpace(destinationFolder))
                     throw new InvalidOperationException(Localization.T(work.Settings.Language, "destination_required"));
-                var destination = FileNameService.FindAvailablePath(destinationFolder, fileName, work.SourcePath, work.Settings.Language);
-                var samePath = string.Equals(Path.GetFullPath(work.SourcePath), Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase);
-
-                lock (sync)
+                // Do not hold the event/stop lock while looking for free suffixes.
+                var destination = FileNameService.MoveToAvailablePath(destinationFolder, fileName,
+                    work.SourcePath, work.Settings.Language, token, (source, target) =>
                 {
-                    if (!IsCurrentWorkLocked(work) || token.IsCancellationRequested)
-                        return;
-                    Directory.CreateDirectory(destinationFolder);
-                    if (!samePath)
-                        File.Move(work.SourcePath, destination);
-                }
+                    lock (sync)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        File.Move(source, target);
+                        // A new shot can reuse this path before observers return.
+                        processing.Remove(work.SourcePath);
+                        released = true;
+                    }
+                });
 
                 if (!IsCurrentWork(work)) return;
-                if (FileRenamed != null && !samePath)
+                if (FileRenamed != null && destination != null)
                 {
                     try { FileRenamed(work.SourcePath, destination); }
                     catch { /* UI observers must not turn a successful move into a reported processing failure. */ }
                 }
-                Report(work.Generation, lang => Localization.T(lang, "rename_done", Path.GetFileName(destination)), false, true);
+                var completedName = Path.GetFileName(destination ?? work.SourcePath);
+                Report(work.Generation, lang => Localization.T(lang, "rename_done", completedName), false, true);
             }
             catch (OperationCanceledException)
             {
@@ -275,8 +304,15 @@ namespace SSRename
             }
             finally
             {
-                CompleteWork(work);
+                if (!released)
+                    lock (sync) processing.Remove(work.SourcePath);
             }
+        }
+
+        private static bool HasIdentity(ScreenshotContext context)
+        {
+            return context != null && !string.IsNullOrWhiteSpace(context.CharacterName) &&
+                !string.IsNullOrWhiteSpace(context.WorldName);
         }
 
         private bool IsCurrentWork(WorkItem work)
@@ -290,16 +326,6 @@ namespace SSRename
                 ReferenceEquals(generationCancellation, work.Cancellation) && !work.Cancellation.IsCancellationRequested;
         }
 
-        private void CompleteWork(WorkItem work)
-        {
-            lock (sync)
-            {
-                processing.Remove(work.SourcePath);
-                activeJobs--;
-                Monitor.PulseAll(sync);
-            }
-        }
-
         private static bool WaitUntilReady(string path, TimeSpan timeout, CancellationToken cancellationToken)
         {
             var deadline = DateTime.UtcNow + timeout;
@@ -308,12 +334,11 @@ namespace SSRename
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    if (File.Exists(path))
-                    {
-                        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
-                            if (stream.Length > 0) return true;
-                    }
+                    using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                        if (stream.Length > 0) return true;
                 }
+                catch (FileNotFoundException) { throw; }
+                catch (DirectoryNotFoundException) { throw; }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
                 if (cancellationToken.WaitHandle.WaitOne(150))
@@ -324,22 +349,13 @@ namespace SSRename
 
         private void OnWatcherError(object sender, ErrorEventArgs e)
         {
-            PluginSettings snapshot;
             long currentGeneration;
             lock (sync)
             {
                 if (!accepting || disposed || !ReferenceEquals(sender, watcher) || settings == null) return;
-                snapshot = settings.Clone();
                 currentGeneration = generation;
             }
             Report(currentGeneration, lang => Localization.T(lang, "watch_error", e.GetException().Message), true, true);
-        }
-
-        private void ReportForCurrent(Func<string,string> message, bool isError)
-        {
-            long currentGeneration;
-            lock (sync) currentGeneration = generation;
-            Report(currentGeneration, message, isError, true);
         }
 
         private Func<string,string> lastStatus;
